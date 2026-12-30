@@ -1,110 +1,88 @@
-import Link from "next/link";
-import { auth, signOut } from "@/auth";
-import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Dashboard } from "@/components/ui/dashboard";
-
-export const dynamic = "force-dynamic";
-
-const features = [
-  {
-    icon: "⚡",
-    title: "Decks in seconds",
-    description:
-      "Drop in any PDF and Recall pulls out the key concepts as flashcards. You review and approve every card before it's saved — the AI drafts, you decide.",
-  },
-  {
-    icon: "🧠",
-    title: "Spaced repetition, done right",
-    description:
-      "Every card is scheduled with the SM-2 algorithm — the same system behind Anki — so you review each concept right before you'd forget it.",
-  },
-  {
-    icon: "🔒",
-    title: "Private by design",
-    description:
-      "Your PDF is parsed entirely in your browser. The file never leaves your machine — only the text needed to generate your cards is ever sent.",
-  },
-];
+import { Dashboard } from "@/components/dashboard";
+import { DemoCard } from "@/components/demo-card";
+import { ButtonLink } from "@/components/ui/button-link";
+import { getUser } from "@/lib/session";
 
 const steps = [
-  { n: 1, title: "Drop a PDF", description: "Text is extracted instantly — right in your browser." },
-  { n: 2, title: "Review & edit", description: "Approve, fix, or delete each AI-generated card. Nothing is saved until you say so." },
-  { n: 3, title: "Study on schedule", description: "Recall tells you exactly which cards are due today. Rate each one and the schedule adapts." },
+  {
+    title: "Drop a PDF",
+    description:
+      "Its text is read right in your browser. The file never leaves your computer: only the text is sent to write your cards.",
+  },
+  {
+    title: "Review the cards",
+    description:
+      "The AI drafts flashcards, multiple choice or true/false questions. Fix or delete any of them. Nothing is saved until you say so.",
+  },
+  {
+    title: "Study what's due",
+    description:
+      "Each card is scheduled with SM-2, the algorithm Anki grew from, so it returns shortly before you'd forget it.",
+  },
 ];
 
 export default async function Home() {
-  const session = await auth();
+  const user = await getUser();
 
-  // ── Signed out: landing page ──
-  if (!session?.user?.id) {
+  if (user) {
+    const firstName = user.name?.trim().split(/\s+/)[0];
     return (
-      <main className="flex min-h-screen flex-col">
-        <section className="flex flex-1 flex-col items-center justify-center gap-6 px-4 py-24 text-center">
-          <span className="rounded-full border px-3 py-1 text-sm text-muted-foreground">
-            Free · Open source · No passwords
-          </span>
-          <h1 className="max-w-3xl text-5xl font-bold tracking-tight sm:text-6xl">
-            Turn any PDF into flashcards you&apos;ll actually remember
-          </h1>
-          <p className="max-w-xl text-lg text-muted-foreground">
-            Recall extracts the key concepts with AI, then schedules every card with
-            spaced repetition — so you study what matters, exactly when you&apos;re
-            about to forget it.
-          </p>
-          <Link href="/login">
-            <Button size="lg">Get started — it&apos;s free</Button>
-          </Link>
-        </section>
-
-        <section className="mx-auto grid max-w-5xl gap-4 px-4 pb-16 sm:grid-cols-3">
-          {features.map((f) => (
-            <Card key={f.title}>
-              <CardHeader>
-                <span className="text-3xl">{f.icon}</span>
-                <CardTitle className="mt-2 text-lg">{f.title}</CardTitle>
-              </CardHeader>
-              <CardContent className="text-sm text-muted-foreground">{f.description}</CardContent>
-            </Card>
-          ))}
-        </section>
-
-        <section className="mx-auto max-w-5xl px-4 pb-24">
-          <h2 className="mb-8 text-center text-2xl font-semibold tracking-tight">How it works</h2>
-          <div className="grid gap-4 sm:grid-cols-3">
-            {steps.map((s) => (
-              <div key={s.n} className="rounded-xl border p-6">
-                <span className="flex h-8 w-8 items-center justify-center rounded-full bg-primary text-sm font-semibold text-primary-foreground">
-                  {s.n}
-                </span>
-                <h3 className="mt-4 font-medium">{s.title}</h3>
-                <p className="mt-1 text-sm text-muted-foreground">{s.description}</p>
-              </div>
-            ))}
-          </div>
-        </section>
-
-        <footer className="border-t py-8 text-center text-sm text-muted-foreground">
-          Built with Next.js, Neon &amp; Gemini ·{" "}
-          <a
-            href="https://github.com/Chitopro2255V/recall"
-            target="_blank"
-            rel="noreferrer"
-            className="underline underline-offset-4 hover:text-foreground"
-          >
-            View the source on GitHub
-          </a>
-        </footer>
+      <main className="mx-auto w-full max-w-5xl flex-1 px-4 py-10">
+        <h1 className="text-3xl font-bold tracking-tight">Welcome back{firstName && `, ${firstName}`}</h1>
+        <Dashboard userId={user.id} />
       </main>
     );
   }
 
-  // ── Signed in: dashboard ──
   return (
-    <main className="mx-auto max-w-5xl px-4 py-12">
-        <h1 className="text-3xl font-bold tracking-tight">Welcome back 👋</h1>
+    <>
+      <main className="mx-auto w-full max-w-5xl flex-1 px-4">
+        <section className="grid items-center gap-12 py-14 lg:grid-cols-2 lg:gap-16 lg:py-24">
+          <div>
+            <h1 className="text-4xl leading-[1.08] font-bold tracking-tight text-balance sm:text-5xl lg:text-6xl">
+              Turn any PDF into flashcards you&apos;ll actually remember
+            </h1>
+            <p className="mt-6 max-w-[46ch] text-lg text-muted-foreground">
+              Recall pulls out the key concepts with AI, then brings each card back right when
+              you&apos;re about to forget it.
+            </p>
+            <div className="mt-8 flex flex-wrap items-center gap-x-5 gap-y-3">
+              <ButtonLink href="/login" className="h-12 px-6 text-base">
+                Create your first deck
+              </ButtonLink>
+              <span className="text-muted-foreground">Free, no password needed</span>
+            </div>
+          </div>
+          <DemoCard />
+        </section>
 
-      <Dashboard userId={session.user.id} />
-    </main>
+        <section className="border-t py-14 lg:py-20">
+          <h2 className="text-2xl font-bold tracking-tight">How it works</h2>
+          <ol className="mt-8 grid gap-10 sm:grid-cols-3">
+            {steps.map((step, i) => (
+              <li key={step.title}>
+                <h3 className="text-lg font-semibold">
+                  <span className="mr-2 text-primary tabular-nums">{i + 1}</span>
+                  {step.title}
+                </h3>
+                <p className="mt-2 text-muted-foreground">{step.description}</p>
+              </li>
+            ))}
+          </ol>
+        </section>
+      </main>
+
+      <footer className="border-t px-4 py-8 text-center text-sm text-muted-foreground">
+        Built with Next.js, Neon and Gemini.{" "}
+        <a
+          href="https://github.com/Chitopro2255V/recall"
+          target="_blank"
+          rel="noreferrer"
+          className="underline underline-offset-4 hover:text-foreground"
+        >
+          View the source on GitHub
+        </a>
+      </footer>
+    </>
   );
 }

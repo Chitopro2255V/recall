@@ -2,189 +2,206 @@
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
+import { Trash2 } from "lucide-react";
+import { cn } from "cn";
+import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import { Badge } from "@/components/ui/badge";
-import { Card as UICard, CardContent } from "@/components/ui/card";
-import type { GeneratedCard } from "@/lib/card-types";
+import { api, errorMessage } from "@/lib/api-client";
+import type { CardType, GeneratedCard } from "@/lib/card-types";
+import { count } from "@/lib/format";
+import { BACK_MAX, FRONT_MAX, TITLE_MAX } from "@/lib/limits";
+import { useLeaveWarning } from "./use-leave-warning";
+
+/** A card being edited. The id keeps React's inputs matched after a delete. */
+type Draft = GeneratedCard & { id: number };
+
+const FRONT_LABEL: Record<CardType, string> = { basic: "Question", mc: "Question", tf: "Statement" };
+
+const isComplete = (c: Draft) =>
+  Boolean(c.front.trim()) &&
+  (c.type === "basic"
+    ? Boolean(c.back.trim())
+    : c.correctIndex !== undefined && (c.options ?? []).every((o) => o.trim()));
+
+/** The answer of a quiz card is derived from its options, never typed. */
+const toPayload = ({ type, front, back, options, correctIndex, sourcePage }: Draft): GeneratedCard =>
+  type === "basic"
+    ? { type, front, back, sourcePage }
+    : { type, front, back: options![correctIndex!], options, correctIndex, sourcePage };
 
 export function ReviewEditor({
   initialCards,
   sourceFilename,
+  onDiscard,
 }: {
   initialCards: GeneratedCard[];
   sourceFilename: string;
+  onDiscard: () => void;
 }) {
   const router = useRouter();
   const [title, setTitle] = useState(
-    sourceFilename.replace(/\.pdf$/i, "") || "Untitled deck"
+    () => sourceFilename.replace(/\.pdf$/i, "").slice(0, TITLE_MAX) || "Untitled deck"
   );
-  const [cards, setCards] = useState<GeneratedCard[]>(initialCards);
+  const [cards, setCards] = useState<Draft[]>(() => initialCards.map((c, id) => ({ ...c, id })));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  useLeaveWarning();
 
-  const update = (i: number, field: "front" | "back", value: string) =>
-    setCards((prev) => prev.map((c, idx) => (idx === i ? { ...c, [field]: value } : c)));
+  const update = (id: number, change: Partial<GeneratedCard>) =>
+    setCards((prev) => prev.map((c) => (c.id === id ? { ...c, ...change } : c)));
 
-  const updateOption = (i: number, oi: number, value: string) =>
-    setCards((prev) =>
-      prev.map((c, idx) =>
-        idx === i && c.options ? { ...c, options: c.options.map((o, j) => (j === oi ? value : o)) } : c
-      )
-    );
-
-  const setCorrect = (i: number, oi: number) =>
-    setCards((prev) => prev.map((c, idx) => (idx === i ? { ...c, correctIndex: oi } : c)));
-
-  const remove = (i: number) => setCards((prev) => prev.filter((_, idx) => idx !== i));
-
-  const isValid = (c: GeneratedCard) => {
-    if (c.type === "basic") return Boolean(c.front.trim() && c.back.trim());
-    if (c.type === "tf") return Boolean(c.front.trim());
-    return (
-      Boolean(c.front.trim()) &&
-      (c.options?.length ?? 0) >= 2 &&
-      c.options!.every((o) => o.trim().length > 0)
-    );
-  };
-
-  const validCount = cards.filter(isValid).length;
+  const complete = cards.filter(isComplete);
 
   const save = async () => {
-    setError("");
     if (!title.trim()) return setError("Give your deck a title.");
-    if (validCount === 0) return setError("Keep at least one complete card.");
+    if (complete.length === 0) return setError("Keep at least one complete card.");
 
+    setError("");
     setSaving(true);
     try {
-      const res = await fetch("/api/decks", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          title: title.trim(),
-          sourceFilename,
-          cards: cards.filter(isValid).map((c) => {
-            if (c.type === "basic") {
-              return { type: c.type, front: c.front.trim(), back: c.back.trim(), sourcePage: c.sourcePage };
-            }
-            // back is DERIVED for quiz cards — never trust a stale copy
-            const back = c.type === "tf" ? (c.correctIndex === 0 ? "True" : "False") : c.options![c.correctIndex!];
-            return {
-              type: c.type,
-              front: c.front.trim(),
-              back,
-              options: c.options!.map((o) => o.trim()),
-              correctIndex: c.correctIndex!,
-              sourcePage: c.sourcePage,
-            };
-          }),
-        }),
+      const { deckId } = await api<{ deckId: string }>("/api/decks", {
+        body: { title, sourceFilename: sourceFilename.slice(0, 255), cards: complete.map(toPayload) },
       });
-      const body = await res.json();
-      if (!res.ok) throw new Error(body.error ?? "Saving failed.");
-      router.push("/decks");
+      toast.success("Deck saved");
+      router.push(`/decks/${deckId}`);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(errorMessage(e));
       setSaving(false);
     }
   };
 
   return (
-    <div className="space-y-4">
+    <div className="mt-2 space-y-6">
+      <p className="max-w-prose text-muted-foreground">
+        Fix anything the AI got wrong and delete what you don&apos;t need. Nothing is stored until you save.
+      </p>
+
       <div className="space-y-2">
         <Label htmlFor="title">Deck title</Label>
-        <Input id="title" value={title} onChange={(e) => setTitle(e.target.value)} maxLength={120} />
+        <Input id="title" value={title} onChange={(e) => setTitle(e.target.value)} maxLength={TITLE_MAX} />
       </div>
-      <p className="text-sm text-muted-foreground">
-        {cards.length} items — fix anything the AI got wrong, delete the junk. Nothing is stored
-        until you hit Save.
-      </p>
-      <div className="space-y-3">
-        {cards.map((c, i) => (
-          <UICard key={i}>
-            <CardContent className="space-y-3 p-4">
-              <div className="flex items-center justify-between">
-                <span className="text-xs text-muted-foreground">
-                  {c.type === "mc" ? "Question" : c.type === "tf" ? "Statement" : "Card"} {i + 1} · p. {c.sourcePage}
-                </span>
-                <Button variant="ghost" size="sm" onClick={() => remove(i)}>Delete</Button>
-              </div>
 
-              <Input
-                value={c.front}
-                onChange={(e) => update(i, "front", e.target.value)}
-                placeholder={c.type === "basic" ? "Front (question)" : c.type === "tf" ? "Statement" : "Question"}
-                maxLength={300}
-              />
-
-              {c.type === "basic" && (
-                <Textarea
-                  value={c.back}
-                  onChange={(e) => update(i, "back", e.target.value)}
-                  placeholder="Back (answer)"
-                  maxLength={1000}
-                  rows={3}
-                />
-              )}
-
-              {c.type === "mc" && (
-                <div className="space-y-2">
-                  <p className="text-xs text-muted-foreground">Select the correct answer:</p>
-                  {c.options?.map((opt, oi) => (
-                    <label key={oi} className="flex items-center gap-2">
-                      <input
-                        type="radio"
-                        name={`correct-${i}`}
-                        checked={c.correctIndex === oi}
-                        onChange={() => setCorrect(i, oi)}
-                      />
-                      <Input
-                        value={opt}
-                        onChange={(e) => updateOption(i, oi, e.target.value)}
-                        placeholder={`Option ${oi + 1}`}
-                        maxLength={300}
-                      />
-                      {c.correctIndex === oi && <Badge variant="secondary">correct</Badge>}
-                    </label>
-                  ))}
-                </div>
-              )}
-
-              {c.type === "tf" && (
-                <div className="flex items-center gap-2">
-                  <span className="text-xs text-muted-foreground">Answer:</span>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant={c.correctIndex === 0 ? "default" : "outline"}
-                    onClick={() => setCorrect(i, 0)}
-                  >
-                    True
-                  </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant={c.correctIndex === 1 ? "default" : "outline"}
-                    onClick={() => setCorrect(i, 1)}
-                  >
-                    False
-                  </Button>
-                </div>
-              )}
-            </CardContent>
-          </UICard>
+      <ol className="space-y-4">
+        {cards.map((card, i) => (
+          <li key={card.id} className={cn("space-y-3 rounded-lg border bg-card p-4 shadow-xs", !isComplete(card) && "border-warning")}>
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-sm text-muted-foreground">
+                Card {i + 1}, page {card.sourcePage}
+                {!isComplete(card) && (
+                  <span className="ml-2 font-semibold text-warning">Incomplete, won&apos;t be saved</span>
+                )}
+              </span>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                onClick={() => setCards((prev) => prev.filter((c) => c.id !== card.id))}
+                aria-label={`Delete card ${i + 1}`}
+                title="Delete card"
+              >
+                <Trash2 aria-hidden="true" />
+              </Button>
+            </div>
+            <CardFields card={card} number={i + 1} onChange={(change) => update(card.id, change)} />
+          </li>
         ))}
+      </ol>
+
+      <div className="sticky bottom-0 -mx-4 space-y-3 border-t bg-background/95 px-4 py-3 backdrop-blur">
+        {error && (
+          <p role="alert" className="text-sm text-destructive">
+            {error}
+          </p>
+        )}
+        <div className="flex gap-2">
+          <Button onClick={save} disabled={saving} className="flex-1">
+            {saving ? "Saving…" : `Save deck with ${count(complete.length, "card")}`}
+          </Button>
+          <Button variant="outline" onClick={onDiscard} disabled={saving}>
+            Start over
+          </Button>
+        </div>
       </div>
-      {error && (
-        <p className="rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-sm text-destructive">
-          {error}
-        </p>
-      )}
-      <Button onClick={save} disabled={saving} className="w-full">
-        {saving ? "Saving…" : `Save deck (${validCount} items)`}
-      </Button>
     </div>
+  );
+}
+
+function CardFields({
+  card,
+  number,
+  onChange,
+}: {
+  card: Draft;
+  number: number;
+  onChange: (change: Partial<GeneratedCard>) => void;
+}) {
+  const label = FRONT_LABEL[card.type];
+
+  return (
+    <>
+      <Textarea
+        value={card.front}
+        onChange={(e) => onChange({ front: e.target.value })}
+        aria-label={`${label} ${number}`}
+        placeholder={label}
+        maxLength={FRONT_MAX}
+        className="min-h-9 font-semibold"
+      />
+
+      {card.type === "basic" && (
+        <Textarea
+          value={card.back}
+          onChange={(e) => onChange({ back: e.target.value })}
+          aria-label={`Answer ${number}`}
+          placeholder="Answer"
+          maxLength={BACK_MAX}
+        />
+      )}
+
+      {card.type === "mc" && (
+        <fieldset className="space-y-2">
+          <legend className="mb-2 text-sm text-muted-foreground">Mark the correct answer</legend>
+          {card.options?.map((option, i) => (
+            <div key={i} className="flex items-center gap-3">
+              <input
+                type="radio"
+                className="size-4 shrink-0 accent-primary"
+                name={`correct-${card.id}`}
+                checked={card.correctIndex === i}
+                onChange={() => onChange({ correctIndex: i })}
+                aria-label={`Option ${i + 1} is correct`}
+              />
+              <Input
+                value={option}
+                onChange={(e) =>
+                  onChange({ options: card.options!.map((o, j) => (j === i ? e.target.value : o)) })
+                }
+                aria-label={`Option ${i + 1}`}
+                placeholder={`Option ${i + 1}`}
+                maxLength={FRONT_MAX}
+              />
+            </div>
+          ))}
+        </fieldset>
+      )}
+
+      {card.type === "tf" && (
+        <div className="flex items-center gap-2" role="group" aria-label={`Answer ${number}`}>
+          {["True", "False"].map((answer, i) => (
+            <Button
+              key={answer}
+              size="sm"
+              variant={card.correctIndex === i ? "default" : "outline"}
+              aria-pressed={card.correctIndex === i}
+              onClick={() => onChange({ correctIndex: i })}
+            >
+              {answer}
+            </Button>
+          ))}
+        </div>
+      )}
+    </>
   );
 }

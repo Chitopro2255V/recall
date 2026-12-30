@@ -9,7 +9,9 @@
  * is what makes it fully unit-testable — see sm2.test.ts.
  */
 
-export type Rating = "again" | "hard" | "good" | "easy";
+/** Worst to best — also the order of the buttons and of the 1–4 keys. */
+export const RATINGS = ["again", "hard", "good", "easy"] as const;
+export type Rating = (typeof RATINGS)[number];
 
 // SM-2 scores "quality of response" on a 0–5 scale; the four buttons
 // map to the four meaningful values (0–1, total blackouts, fold into "again").

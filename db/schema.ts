@@ -2,6 +2,7 @@ import { relations } from "drizzle-orm";
 import {
   pgTable, pgEnum, uuid, text, integer, real, timestamp, index, primaryKey, jsonb
 } from "drizzle-orm/pg-core";
+import type { AdapterAccountType } from "next-auth/adapters";
 
 export const users = pgTable("users", {
   id: uuid("id").primaryKey().defaultRandom(),
@@ -14,8 +15,8 @@ export const users = pgTable("users", {
 });
 
 // ── Auth.js tables ──────────────────────────────────────────────
-// We only use magic links today. accounts/authenticators exist for
-// future OAuth ("Continue with Google") / passkey support.
+// Magic links + Google sign-in. authenticators exists for future
+// passkey support and isn't wired to the adapter yet.
 
 export const sessions = pgTable("sessions", {
   sessionToken: text("session_token").primaryKey(),
@@ -31,16 +32,17 @@ export const verificationTokens = pgTable("verification_tokens", {
 
 export const accounts = pgTable("accounts", {
   userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
-  type: text("type").notNull(),
+  type: text("type").$type<AdapterAccountType>().notNull(),
   provider: text("provider").notNull(),
   providerAccountId: text("provider_account_id").notNull(),
-  refreshToken: text("refresh_token"),
-  accessToken: text("access_token"),
-  expiresAt: integer("expires_at"),
-  tokenType: text("token_type"),
+  // Auth.js looks these up by their snake_case names — don't camelCase them.
+  refresh_token: text("refresh_token"),
+  access_token: text("access_token"),
+  expires_at: integer("expires_at"),
+  token_type: text("token_type"),
   scope: text("scope"),
-  idToken: text("id_token"),
-  sessionState: text("session_state"),
+  id_token: text("id_token"),
+  session_state: text("session_state"),
 }, (t) => [primaryKey({ columns: [t.provider, t.providerAccountId] })]);
 
 export const authenticators = pgTable("authenticators", {
@@ -54,15 +56,19 @@ export const authenticators = pgTable("authenticators", {
   transports: text("transports"),
 }, (t) => [primaryKey({ columns: [t.userId, t.providerAccountId] })]);
 
-export const decks = pgTable("decks", {
-  id: uuid("id").primaryKey().defaultRandom(),
-  userId: uuid("user_id")
-    .notNull()
-    .references(() => users.id, { onDelete: "cascade" }),
-  title: text("title").notNull(),
-  sourceFilename: text("source_filename"),
-  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-});
+export const decks = pgTable(
+  "decks",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    title: text("title").notNull(),
+    sourceFilename: text("source_filename"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("decks_user_idx").on(t.userId)]
+);
 
 export const cardStatus = pgEnum("card_status", ["new", "review", "suspended"]);
 
@@ -75,10 +81,10 @@ export const cards = pgTable(
       .references(() => decks.id, { onDelete: "cascade" }),
     front: text("front").notNull(),
     back: text("back").notNull(),
-    type: text("type").notNull().default("basic"), // basic | cloze (V2)
+    type: text("type").notNull().default("basic"), // basic | mc | tf
     options: jsonb("options").$type<string[] | null>(), // quiz options (null for flashcards)
     correctIndex: integer("correct_index"), // index of the correct option
-    // --- SM-2 state (used in M3) ---
+    // --- SM-2 state ---
     ease: real("ease").notNull().default(2.5),
     intervalDays: integer("interval_days").notNull().default(0),
     reps: integer("reps").notNull().default(0),
