@@ -1,14 +1,13 @@
 import { z } from "zod";
-import { and, eq, lte, ne } from "drizzle-orm";
-import { auth } from "@/auth";
+import { and, asc, eq, ne } from "drizzle-orm";
 import { db } from "@/db";
 import { decks, cards, reviews } from "@/db/schema";
-import { review as sm2Review, type Rating } from "@/lib/sm2";
+import { MAX_CARDS, SESSION_SIZE } from "@/lib/limits";
+import { inDocumentOrder, isDue, isUuid } from "@/lib/queries";
+import { getUser, unauthorized } from "@/lib/session";
+import { QUALITY, RATINGS, review as sm2Review } from "@/lib/sm2";
 
-const cardColumns = {
-  id: cards.id,
-  front: cards.front,
-  back: cards.back,
+const schedule = {
   ease: cards.ease,
   intervalDays: cards.intervalDays,
   reps: cards.reps,
@@ -19,57 +18,56 @@ const cardColumns = {
 //   ?deckId=...               → due cards only (SM-2 scheduled)
 //   ?deckId=...&mode=practice → ALL cards, no schedule impact
 export async function GET(req: Request) {
-  const session = await auth();
-  if (!session?.user?.id) {
-    return Response.json({ error: "Unauthorized" }, { status: 401 });
+  const user = await getUser();
+  if (!user) return unauthorized();
+
+  const params = new URL(req.url).searchParams;
+  const deckId = params.get("deckId") ?? "";
+  const practice = params.get("mode") === "practice";
+
+  if (!isUuid(deckId)) {
+    return Response.json({ error: "Invalid deckId" }, { status: 400 });
   }
 
-  const url = new URL(req.url);
-  const deckId = url.searchParams.get("deckId");
-  const practice = url.searchParams.get("mode") === "practice";
-
-  if (!deckId) {
-    return Response.json({ error: "Missing deckId" }, { status: 400 });
-  }
-
-  // Practice ignores dueAt; scheduled study enforces it.
-  // Ownership via join in both cases (IDOR protection, as always).
-  const where = practice
-    ? and(
-        eq(decks.id, deckId),
-        eq(decks.userId, session.user.id),
-        ne(cards.status, "suspended")
-      )
-    : and(
-        eq(decks.id, deckId),
-        eq(decks.userId, session.user.id),
-        lte(cards.dueAt, new Date()),
-        ne(cards.status, "suspended")
-      );
-
+  const limit = practice ? MAX_CARDS : SESSION_SIZE;
   const rows = await db
-    .select(cardColumns)
+    .select({
+      id: cards.id,
+      type: cards.type,
+      front: cards.front,
+      back: cards.back,
+      options: cards.options,
+      correctIndex: cards.correctIndex,
+      ...schedule,
+    })
     .from(cards)
     .innerJoin(decks, eq(cards.deckId, decks.id))
-    .where(where)
-    .limit(practice ? 50 : 30);
+    // Ownership via join (IDOR protection, as always).
+    // Practice ignores dueAt; scheduled study enforces it.
+    .where(
+      and(
+        eq(decks.id, deckId),
+        eq(decks.userId, user.id),
+        practice ? ne(cards.status, "suspended") : isDue
+      )
+    )
+    .orderBy(...(practice ? inDocumentOrder : [asc(cards.dueAt), ...inDocumentOrder]))
+    .limit(limit + 1); // one extra tells us whether another session is waiting
 
-  return Response.json({ cards: rows });
+  return Response.json({ cards: rows.slice(0, limit), hasMore: rows.length > limit });
 }
 
 // ── POST: rate a card — SM-2 update + review log ─────────────────
 // (practice mode never calls this; that's the whole point)
 
 const ratingSchema = z.object({
-  cardId: z.string().uuid(),
-  rating: z.enum(["again", "hard", "good", "easy"]),
+  cardId: z.uuid(),
+  rating: z.enum(RATINGS),
 });
 
 export async function POST(req: Request) {
-  const session = await auth();
-  if (!session?.user?.id) {
-    return Response.json({ error: "Unauthorized" }, { status: 401 });
-  }
+  const user = await getUser();
+  if (!user) return unauthorized();
 
   const parsed = ratingSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) {
@@ -78,44 +76,27 @@ export async function POST(req: Request) {
   const { cardId, rating } = parsed.data;
 
   const [card] = await db
-    .select({
-      id: cards.id,
-      ease: cards.ease,
-      intervalDays: cards.intervalDays,
-      reps: cards.reps,
-      lapses: cards.lapses,
-    })
+    .select(schedule)
     .from(cards)
     .innerJoin(decks, eq(cards.deckId, decks.id))
-    .where(and(eq(cards.id, cardId), eq(decks.userId, session.user.id)))
+    .where(and(eq(cards.id, cardId), eq(decks.userId, user.id)))
     .limit(1);
 
   if (!card) {
     return Response.json({ error: "Card not found" }, { status: 404 });
   }
 
-  const next = sm2Review(
-    { ease: card.ease, intervalDays: card.intervalDays, reps: card.reps, lapses: card.lapses },
-    rating as Rating
-  );
+  const next = sm2Review(card, rating);
 
-  await db
-    .update(cards)
-    .set({
-      ease: next.ease,
-      intervalDays: next.intervalDays,
-      reps: next.reps,
-      lapses: next.lapses,
-      dueAt: next.dueAt,
-      status: "review",
-    })
-    .where(eq(cards.id, cardId));
-
-  await db.insert(reviews).values({
-    cardId,
-    rating: { again: 2, hard: 3, good: 4, easy: 5 }[rating],
-    intervalAfter: next.intervalDays,
-  });
+  // One transaction: the schedule and the review log never disagree.
+  await db.batch([
+    db.update(cards).set({ ...next, status: "review" }).where(eq(cards.id, cardId)),
+    db.insert(reviews).values({
+      cardId,
+      rating: QUALITY[rating],
+      intervalAfter: next.intervalDays,
+    }),
+  ]);
 
   return Response.json({ nextDueAt: next.dueAt, intervalDays: next.intervalDays });
 }

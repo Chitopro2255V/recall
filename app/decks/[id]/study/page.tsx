@@ -1,8 +1,10 @@
-import { redirect } from "next/navigation";
-import { auth } from "@/auth";
+import type { Metadata } from "next";
+import { notFound } from "next/navigation";
+import { getDeck } from "@/lib/queries";
+import { requireUser } from "@/lib/session";
 import { StudySession } from "./session";
 
-export const dynamic = "force-dynamic";
+export const metadata: Metadata = { title: "Study" };
 
 export default async function StudyPage({
   params,
@@ -11,11 +13,13 @@ export default async function StudyPage({
   params: Promise<{ id: string }>;
   searchParams: Promise<{ mode?: string }>;
 }) {
-  const session = await auth();
-  if (!session?.user?.id) redirect("/login");
+  const user = await requireUser();
+  const [{ id }, { mode }] = await Promise.all([params, searchParams]);
 
-  const { id } = await params;
-  const { mode } = await searchParams;
+  const deck = await getDeck(user.id, id);
+  if (!deck) notFound();
 
-  return <StudySession deckId={id} mode={mode === "practice" ? "practice" : "due"} />;
+  const studyMode = mode === "practice" ? "practice" : "due";
+  // The key restarts the session when switching between due and practice.
+  return <StudySession key={studyMode} deckId={deck.id} deckTitle={deck.title} mode={studyMode} />;
 }

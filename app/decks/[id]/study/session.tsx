@@ -1,312 +1,254 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useReducer, useRef, useState } from "react";
+import { ArrowLeft, Loader2 } from "lucide-react";
 import Link from "next/link";
-import { Flashcard } from "./flashcard";
+import { toast } from "sonner";
+import { CenteredPage } from "@/components/centered-page";
+import { Flashcard } from "@/components/flashcard";
+import { RatingBar } from "@/components/rating-bar";
 import { Button } from "@/components/ui/button";
+import { ButtonLink } from "@/components/ui/button-link";
 import { Progress } from "@/components/ui/progress";
-import { Badge } from "@/components/ui/badge";
-import { Card as UICard, CardContent } from "@/components/ui/card";
+import { api, errorMessage } from "@/lib/api-client";
+import type { StudyCard } from "@/lib/card-types";
+import { RATINGS, type Rating } from "@/lib/sm2";
+import { allowedRatings, currentCard, isQuiz, startSession, studyReducer } from "@/lib/study-session";
+import { QuizCard } from "./quiz-card";
+import { Summary, type Mode } from "./summary";
 
-type StudyCard = {
-  id: string;
-  front: string;
-  back: string;
-  ease: number;
-  intervalDays: number;
-  reps: number;
-  lapses: number;
-};
+type Load = { status: "loading" } | { status: "error"; message: string } | { status: "ready"; hasMore: boolean };
 
-type Phase = "loading" | "studying" | "empty" | "done" | "error";
-type Mode = "due" | "practice";
+export function StudySession({ deckId, deckTitle, mode }: { deckId: string; deckTitle: string; mode: Mode }) {
+  const [load, setLoad] = useState<Load>({ status: "loading" });
+  const [batch, setBatch] = useState(0); // bumping it loads the next due cards
+  const [session, dispatch] = useReducer(studyReducer, [], startSession);
+  // Ratings are saved one at a time, in order: two for the same card at once
+  // would both start from the same schedule and one would be lost.
+  const saving = useRef<Promise<unknown>>(Promise.resolve());
 
-export function StudySession({ deckId, mode }: { deckId: string; mode: Mode }) {
-  const [phase, setPhase] = useState<Phase>("loading");
-  const [error, setError] = useState("");
-  const [queue, setQueue] = useState<StudyCard[]>([]);
-  const [current, setCurrent] = useState(0);
-  const [flipped, setFlipped] = useState(false);
-  const [answered, setAnswered] = useState(0);
-  const [againCount, setAgainCount] = useState(0);
-  const [hardCount, setHardCount] = useState(0);
-  const [goodCount, setGoodCount] = useState(0);
-  const [easyCount, setEasyCount] = useState(0);
-  const [ratingBusy, setRatingBusy] = useState(false);
-
-  // ── Load the queue: due-only normally, everything in practice ──
   useEffect(() => {
-    const qs = mode === "practice" ? "&mode=practice" : "";
-    fetch(`/api/study?deckId=${deckId}${qs}`)
-      .then(async (res) => {
-        const body = await res.json();
-        if (!res.ok) throw new Error(body.error ?? "Failed to load");
-        setQueue(body.cards);
-        setPhase(body.cards.length === 0 ? "empty" : "studying");
+    const controller = new AbortController();
+    const query = new URLSearchParams({ deckId, mode });
+    saving.current
+      .then(() =>
+        api<{ cards: StudyCard[]; hasMore: boolean }>(`/api/study?${query}`, { signal: controller.signal })
+      )
+      .then(({ cards, hasMore }) => {
+        dispatch({ type: "start", cards });
+        setLoad({ status: "ready", hasMore });
       })
       .catch((e) => {
-        setError(e instanceof Error ? e.message : String(e));
-        setPhase("error");
+        if (!controller.signal.aborted) setLoad({ status: "error", message: errorMessage(e) });
       });
-  }, [deckId, mode]);
+    return () => controller.abort();
+  }, [deckId, mode, batch]);
 
-  // ── Advance to next card / end session. Shared by both modes. ──
-  const advance = useCallback(() => {
-    setFlipped(false);
-    const nextIndex = current + 1;
-    if (nextIndex >= queue.length) {
-      setPhase("done");
-    } else {
-      setCurrent(nextIndex);
+  const card = currentCard(session);
+  const ratings = allowedRatings(session);
+
+  const flip = () => dispatch({ type: "flip" });
+  const next = () => dispatch({ type: "next" });
+
+  const rate = (rating: Rating) => {
+    if (!card) return;
+    dispatch({ type: "rate", rating });
+    saving.current = saving.current.then(() =>
+      api("/api/study", { body: { cardId: card.id, rating }, keepalive: true }).catch(() =>
+        toast.error("That rating wasn't saved. The card stays due, so you'll see it again.")
+      )
+    );
+  };
+
+  // ── Keyboard: Space/Enter reveal · 1–4 answer, then rate · Enter continues ──
+  const onKey = (e: KeyboardEvent) => {
+    if (!card || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+    // Space and Enter already mean something on a focused button or link.
+    const onControl = e.target instanceof Element && e.target.closest("a, button") !== null;
+
+    if (e.key === " " && !onControl) {
+      e.preventDefault(); // don't scroll
+      flip();
+    } else if (e.key === "Enter" && !onControl) {
+      if (!session.revealed) flip();
+      else if (mode === "practice") next();
+      else if (ratings.length === 1) rate(ratings[0]);
+    } else if (/^[1-4]$/.test(e.key)) {
+      const i = Number(e.key) - 1;
+      if (!session.revealed) dispatch({ type: "choose", option: i });
+      else if (mode === "due" && ratings.includes(RATINGS[i])) rate(RATINGS[i]);
     }
-  }, [current, queue.length]);
+  };
+  useWindowKeydown(onKey);
 
-  // ── Rate a card (due mode): SM-2 update server-side, then advance ──
-  const rate = useCallback(
-    async (rating: "again" | "hard" | "good" | "easy") => {
-      const card = queue[current];
-      if (!card || ratingBusy) return;
-      setRatingBusy(true);
-
-      if (rating === "again") {
-        setQueue((q) => [...q, card]); // re-queue within this session
-        setAgainCount((n) => n + 1);
-      } else if (rating === "hard") setHardCount((n) => n + 1);
-      else if (rating === "good") setGoodCount((n) => n + 1);
-      else setEasyCount((n) => n + 1);
-
-      setAnswered((n) => n + 1);
-
-      fetch("/api/study", {
-        method: "POST",
-        body: JSON.stringify({ cardId: card.id, rating }),
-        headers: { "Content-Type": "application/json" },
-      }).catch((err) => console.error("Rating failed to sync:", err));
-
-      advance();
-      setRatingBusy(false);
-    },
-    [queue, current, ratingBusy, advance]
-  );
-
-  // ── Keyboard: Space flips · 1–4 rate (due) · Enter advances (practice) ──
-  useEffect(() => {
-    if (phase !== "studying") return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.repeat) return;
-      if (e.code === "Space") {
-        e.preventDefault();
-        setFlipped((f) => !f);
-        return;
-      }
-      if (mode === "practice") {
-        if (e.key === "Enter" && flipped) {
-          e.preventDefault();
-          advance();
-        }
-        return;
-      }
-      if (flipped && ["1", "2", "3", "4"].includes(e.key)) {
-        const map = { "1": "again", "2": "hard", "3": "good", "4": "easy" } as const;
-        void rate(map[e.key as "1" | "2" | "3" | "4"]);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [phase, flipped, rate, advance, mode]);
-
-  // ── Renders ──
-
-  if (phase === "loading") {
+  if (load.status === "loading") {
     return (
-      <main className="mx-auto flex max-w-3xl items-center justify-center px-4 py-24">
-        <div className="h-8 w-8 animate-spin rounded-full border-4 border-muted border-t-primary" />
-      </main>
+      <CenteredPage className="flex justify-center">
+        <Loader2 className="size-8 animate-spin text-muted-foreground" aria-label="Loading cards" />
+      </CenteredPage>
     );
   }
 
-  if (phase === "error") {
+  if (load.status === "error") {
     return (
-      <main className="mx-auto max-w-3xl px-4 py-24 text-center">
-        <p className="text-destructive">{error}</p>
-        <Link href={`/decks/${deckId}`} className="mt-4 inline-block">
-          <Button variant="outline">← Back to deck</Button>
-        </Link>
-      </main>
+      <CenteredPage className="text-center">
+        <h1 className="text-2xl font-bold tracking-tight">Couldn&apos;t load your cards</h1>
+        <p className="mt-2 text-muted-foreground">{load.message}</p>
+        <div className="mt-6 flex justify-center gap-3">
+          <Button
+            onClick={() => {
+              setLoad({ status: "loading" });
+              setBatch((n) => n + 1);
+            }}
+          >
+            Try again
+          </Button>
+          <ButtonLink href={`/decks/${deckId}`} variant="outline">
+            Back to deck
+          </ButtonLink>
+        </div>
+      </CenteredPage>
     );
   }
 
-  if (phase === "empty") {
+  if (session.queue.length === 0) {
     return (
-      <main className="mx-auto max-w-3xl px-4 py-24 text-center">
-        <p className="text-4xl">🎉</p>
-        <h1 className="mt-4 text-2xl font-bold">All caught up!</h1>
-        <p className="mx-auto mt-2 max-w-md text-muted-foreground">
-          No cards are due right now — and that&apos;s the algorithm working:
-          you&apos;ll remember more by seeing them again tomorrow than today.
+      <CenteredPage className="max-w-md text-center">
+        <h1 className="text-3xl font-bold tracking-tight">All caught up</h1>
+        <p className="mt-3 text-muted-foreground">
+          No cards in this deck are due right now. That&apos;s the schedule working: seeing them again
+          just before you&apos;d forget is what makes them stick.
         </p>
-        <div className="mt-6 flex flex-wrap justify-center gap-3">
+        <div className="mt-8 flex flex-wrap justify-center gap-3">
           {mode === "due" && (
-            <Link href={`/decks/${deckId}/study?mode=practice`}>
-              <Button>Practice anyway</Button>
-            </Link>
+            <ButtonLink href={`/decks/${deckId}/study?mode=practice`}>Practice anyway</ButtonLink>
           )}
-          <Link href="/decks">
-            <Button variant="outline">All decks</Button>
-          </Link>
+          <ButtonLink href="/decks" variant="outline">
+            All decks
+          </ButtonLink>
         </div>
-      </main>
+      </CenteredPage>
     );
   }
 
-  if (phase === "done") {
-    if (mode === "practice") {
-      return (
-        <main className="mx-auto max-w-3xl px-4 py-24 text-center">
-          <p className="text-4xl">📚</p>
-          <h1 className="mt-4 text-2xl font-bold">Practice complete!</h1>
-          <p className="mt-2 text-muted-foreground">
-            You went through {queue.length} cards. Practice never touches your
-            schedule — every real review date is exactly where SM-2 left it.
-          </p>
-          <div className="mt-6 flex justify-center gap-3">
-            <Link href={`/decks/${deckId}`}>
-              <Button variant="outline">Back to deck</Button>
-            </Link>
-            <Link href="/decks">
-              <Button>All decks</Button>
-            </Link>
-          </div>
-        </main>
-      );
-    }
-
-    const total = answered;
-    const positives = hardCount + goodCount + easyCount;
+  if (!card) {
     return (
-      <main className="mx-auto max-w-3xl px-4 py-24 text-center">
-        <p className="text-4xl">✅</p>
-        <h1 className="mt-4 text-2xl font-bold">Session complete!</h1>
-        <div className="mx-auto mt-8 max-w-md space-y-3 text-left">
-          <UICard>
-            <CardContent className="flex items-center justify-between p-4">
-              <span>Cards rated</span>
-              <span className="font-bold">{total}</span>
-            </CardContent>
-          </UICard>
-          <UICard>
-            <CardContent className="flex items-center justify-between p-4">
-              <span>Again</span>
-              <Badge variant="destructive">{againCount}</Badge>
-            </CardContent>
-          </UICard>
-          <UICard>
-            <CardContent className="flex items-center justify-between p-4">
-              <span>Hard / Good / Easy</span>
-              <span className="font-medium">
-                {hardCount} / {goodCount} / {easyCount}
-                {total > 0 && (
-                  <span className="ml-2 text-muted-foreground">
-                    ({Math.round((positives / total) * 100)}% recalled)
-                  </span>
-                )}
-              </span>
-            </CardContent>
-          </UICard>
-        </div>
-        <div className="mt-8 flex justify-center gap-3">
-          <Link href={`/decks/${deckId}`}>
-            <Button variant="outline">Back to deck</Button>
-          </Link>
-          <Link href="/decks">
-            <Button>All decks</Button>
-          </Link>
-        </div>
-      </main>
+      <Summary
+        session={session}
+        mode={mode}
+        deckId={deckId}
+        onContinue={
+          load.hasMore
+            ? () => {
+                setLoad({ status: "loading" });
+                setBatch((n) => n + 1);
+              }
+            : undefined
+        }
+      />
     );
   }
-
-  // ── studying ──
-  const card = queue[current];
-  const progress =
-    mode === "practice"
-      ? ((current + 1) / queue.length) * 100
-      : (answered / queue.length) * 100;
 
   return (
-    <main className="mx-auto flex min-h-[calc(100vh-3.5rem)] max-w-3xl flex-col px-4 py-8">
-      <div className="flex items-center justify-between">
-        <Link
-          href={`/decks/${deckId}`}
-          className="text-sm text-muted-foreground hover:text-foreground"
-        >
-          ← End session
+    <main className="mx-auto flex w-full max-w-2xl flex-1 flex-col px-4 py-6">
+      <h1 className="sr-only">
+        {mode === "practice" ? "Practicing" : "Studying"} {deckTitle}
+      </h1>
+      <div className="flex items-center justify-between gap-4 text-sm text-muted-foreground">
+        <Link href={`/decks/${deckId}`} className="flex min-w-0 items-center gap-1.5 hover:text-foreground">
+          <ArrowLeft className="size-4 shrink-0" aria-hidden="true" />
+          <span className="truncate">{deckTitle}</span>
         </Link>
-        <div className="flex items-center gap-2">
-          {mode === "practice" && <Badge variant="secondary">Practice</Badge>}
-          <span className="text-sm text-muted-foreground">
-            {current + 1} / {queue.length}
-          </span>
-        </div>
+        <span className="shrink-0 tabular-nums">
+          {mode === "practice" && "Practice, "}
+          {session.index + 1} of {session.queue.length}
+        </span>
       </div>
+      <Progress
+        className="mt-3"
+        value={(session.index / session.queue.length) * 100}
+        aria-label="Session progress"
+      />
 
-      <div className="mt-4">
-        <Progress value={progress} />
-      </div>
-
-      <div className="mt-8 flex flex-1 items-center justify-center">
-        <div className="w-full max-w-2xl">
+      <div className="flex flex-1 flex-col justify-center gap-6 py-6">
+        {isQuiz(card) ? (
+          <QuizCard
+            question={card.front}
+            options={card.options}
+            correctIndex={card.correctIndex}
+            choice={session.choice}
+            onChoose={(option) => dispatch({ type: "choose", option })}
+          />
+        ) : (
+          // The key gives each card a fresh, face-up element. Reusing one would
+          // animate it back from "flipped" and flash the next card's answer.
           <Flashcard
+            key={session.index}
             front={card.front}
             back={card.back}
-            flipped={flipped}
-            onFlip={() => setFlipped((f) => !f)}
+            flipped={session.revealed}
+            onFlip={flip}
           />
+        )}
 
-          <div className="mt-8">
-            {flipped ? (
-              mode === "practice" ? (
-                <div className="flex justify-center">
-                  <Button onClick={advance}>
-                    Next <span className="ml-1 text-xs opacity-50">↵</span>
-                  </Button>
-                </div>
-              ) : (
-                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                  <Button
-                    variant="outline"
-                    className="border-destructive/40 text-destructive"
-                    onClick={() => void rate("again")}
-                    disabled={ratingBusy}
-                  >
-                    Again <span className="ml-1 text-xs opacity-50">1</span>
-                  </Button>
-                  <Button variant="outline" onClick={() => void rate("hard")} disabled={ratingBusy}>
-                    Hard <span className="ml-1 text-xs opacity-50">2</span>
-                  </Button>
-                  <Button onClick={() => void rate("good")} disabled={ratingBusy}>
-                    Good <span className="ml-1 text-xs opacity-50">3</span>
-                  </Button>
-                  <Button
-                    variant="outline"
-                    className="border-primary/40"
-                    onClick={() => void rate("easy")}
-                    disabled={ratingBusy}
-                  >
-                    Easy <span className="ml-1 text-xs opacity-50">4</span>
-                  </Button>
-                </div>
-              )
+        <div className="flex min-h-30 flex-col items-center justify-start gap-3 sm:min-h-24">
+          {!session.revealed ? (
+            isQuiz(card) ? (
+              <Hint>
+                Pick an answer, or press {card.options.map((_, i) => i + 1).join(", ").replace(/, (\d)$/, " or $1")}.
+              </Hint>
             ) : (
+              <>
+                <Button size="lg" className="w-full sm:w-56" onClick={flip}>
+                  Show answer
+                </Button>
+                <Hint>Try to recall it first. Space flips the card.</Hint>
+              </>
+            )
+          ) : mode === "practice" ? (
+            <>
+              <Button size="lg" className="w-full sm:w-56" onClick={next}>
+                Next card
+              </Button>
+              <Hint>Enter goes to the next card.</Hint>
+            </>
+          ) : ratings.length === 1 ? (
+            <>
+              <Button size="lg" className="w-full sm:w-56" onClick={() => rate(ratings[0])}>
+                Continue
+              </Button>
               <p className="text-center text-sm text-muted-foreground">
-                {mode === "practice"
-                  ? "Flip to check yourself — no ratings in practice mode, just flow."
-                  : "Try to recall the answer first — then tap the card (or press Space) to check."}
+                This one comes back before the session ends.
               </p>
-            )}
-          </div>
+            </>
+          ) : (
+            <div className="w-full space-y-3">
+              <RatingBar card={card} allowed={ratings} onRate={rate} />
+              <Hint>
+                How well did you know it? Keys {RATINGS.indexOf(ratings[0]) + 1} to 4 also work.
+              </Hint>
+            </div>
+          )}
         </div>
       </div>
     </main>
   );
+}
+
+/** Keyboard tips, hidden on touch screens where they're just noise. */
+function Hint({ children }: { children: React.ReactNode }) {
+  return <p className="text-center text-sm text-muted-foreground pointer-coarse:hidden">{children}</p>;
+}
+
+/** Subscribes once and always calls the latest handler. */
+function useWindowKeydown(handler: (e: KeyboardEvent) => void) {
+  const latest = useRef(handler);
+  useEffect(() => {
+    latest.current = handler;
+  });
+  const listener = useCallback((e: KeyboardEvent) => latest.current(e), []);
+  useEffect(() => {
+    window.addEventListener("keydown", listener);
+    return () => window.removeEventListener("keydown", listener);
+  }, [listener]);
 }

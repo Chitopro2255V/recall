@@ -1,16 +1,15 @@
 "use server";
 
 import { and, eq } from "drizzle-orm";
-import { redirect } from "next/navigation";
-import { auth } from "@/auth";
 import { db } from "@/db";
 import { decks } from "@/db/schema";
+import { isUuid } from "@/lib/queries";
+import { getUser } from "@/lib/session";
 
 export async function deleteDeck(deckId: string) {
-  const session = await auth();
-  if (!session?.user?.id) throw new Error("Unauthorized");
+  const user = await getUser();
+  if (!user) throw new Error("Unauthorized");
+  if (!isUuid(deckId)) throw new Error("Invalid deck");
 
-  await db.delete(decks).where(and(eq(decks.id, deckId), eq(decks.userId, session.user.id)));
-
-  redirect("/decks");
+  await db.delete(decks).where(and(eq(decks.id, deckId), eq(decks.userId, user.id)));
 }

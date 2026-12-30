@@ -1,192 +1,188 @@
 import { generateObject } from "ai";
 import { google } from "@ai-sdk/google";
 import { z } from "zod";
-import { auth } from "@/auth";
-import { chunkPages, type PageText } from "@/lib/chunker";
-import type { GeneratedCard } from "@/lib/card-types";
+import { chunkPages, type Chunk, type PageText } from "@/lib/chunker";
+import { cleanCards, dedupeCards } from "@/lib/cards";
+import type { GeneratedCard, GenerationMode } from "@/lib/card-types";
+import { MAX_CARDS, MAX_CHARS, MIN_CHARS } from "@/lib/limits";
+import { getUser, unauthorized } from "@/lib/session";
 
 export const maxDuration = 60;
 
-const MAX_CHARS = 90_000;
-const MAX_CARDS = 100;
+// Read from globalThis, not process.env: Gemini's schema subset triggers a
+// harmless warning on every call.
+globalThis.AI_SDK_LOG_WARNINGS = false;
 
-type Mode = "flashcard" | "quiz" | "tf";
-
-const flashcardSchema = z.object({
-  cards: z.array(z.object({
-    front: z.string().min(1).max(300),
-    back: z.string().min(1).max(1000),
-    sourcePage: z.number().int().min(0),
-  })),
-});
-
-const mcSchema = z.object({
-  questions: z.array(z.object({
-    question: z.string().min(1).max(300),
-    options: z.array(z.string().min(1).max(300)).length(4),
-    correctIndex: z.number().int().min(0).max(3),
-    sourcePage: z.number().int().min(0),
-  })),
-});
-
-const tfSchema = z.object({
-  statements: z.array(z.object({
-    statement: z.string().min(1).max(300),
-    answer: z.boolean(),
-    sourcePage: z.number().int().min(0),
-  })),
-});
+// Stop before the platform kills the function, so the chunks that did
+// finish still reach the user.
+const TIME_BUDGET_MS = 52_000;
+const CONCURRENCY = 3;
 
 const BASE_RULES = `- Only use information present in the material. Never invent.
 - Each item tests exactly ONE concept.
-- sourcePage: the page number where the answer appears.
+- sourcePage: the number in the [Page N] marker above the passage with the answer.
 - Skip fluff, headers, page furniture, citations.`;
 
-const PROMPTS: Record<Mode, string> = {
-  flashcard: `${BASE_RULES}
-- Front: a specific question with exactly one correct answer.
+// Schemas stay loose on purpose: cleanCards() enforces the real limits card by
+// card, instead of the SDK rejecting the whole response over one bad item.
+const sourcePage = z.number().int();
+
+/** One structured call to Gemini, normalized to GeneratedCard[]. */
+function defineMode<T>(mode: {
+  rules: string;
+  schema: z.ZodType<T>;
+  toCards: (output: T) => GeneratedCard[];
+}) {
+  return async (chunk: Chunk, abortSignal: AbortSignal): Promise<GeneratedCard[]> => {
+    const { object } = await generateObject({
+      model: google("gemini-flash-latest"),
+      schema: mode.schema,
+      system: `${BASE_RULES}\n${mode.rules}`,
+      prompt: `Material (pages ${chunk.startPage}–${chunk.endPage}):\n\n${chunk.text}`,
+      maxRetries: 1,
+      abortSignal,
+    });
+    return cleanCards(mode.toCards(object as T), chunk);
+  };
+}
+
+const GENERATE: Record<GenerationMode, ReturnType<typeof defineMode>> = {
+  flashcard: defineMode({
+    rules: `- Front: a specific question with exactly one correct answer.
 - Back: 1-3 sentences, self-contained.
 - Generate 5-12 cards.`,
-  quiz: `${BASE_RULES}
-- Exactly 4 options, exactly one correct.
+    schema: z.object({
+      cards: z.array(z.object({ front: z.string(), back: z.string(), sourcePage })),
+    }),
+    toCards: ({ cards }) => cards.map((c) => ({ type: "basic", ...c })),
+  }),
+
+  quiz: defineMode({
+    rules: `- Exactly 4 options, exactly one correct.
 - Distractors must be plausible but clearly wrong to someone who knows the material.
 - Vary the correct answer's position across questions (don't always put it first).
 - Generate 3-8 questions.`,
-  tf: `${BASE_RULES}
-- Statements must be unambiguously true or false based on the material.
+    schema: z.object({
+      questions: z.array(
+        z.object({
+          question: z.string(),
+          options: z.array(z.string()),
+          correctIndex: z.number().int(),
+          sourcePage,
+        })
+      ),
+    }),
+    toCards: ({ questions }) =>
+      questions.map(({ question, options, correctIndex, sourcePage }) => ({
+        type: "mc",
+        front: question,
+        back: options[correctIndex] ?? "", // blank → dropped by cleanCards
+        options,
+        correctIndex,
+        sourcePage,
+      })),
+  }),
+
+  tf: defineMode({
+    rules: `- Statements must be unambiguously true or false based on the material.
 - Aim for roughly half true and half false — a list of all-true is useless for studying.
 - Generate 5-10 statements.`,
+    schema: z.object({
+      statements: z.array(z.object({ statement: z.string(), answer: z.boolean(), sourcePage })),
+    }),
+    toCards: ({ statements }) =>
+      statements.map(({ statement, answer, sourcePage }) => ({
+        type: "tf",
+        front: statement,
+        back: answer ? "True" : "False",
+        options: ["True", "False"],
+        correctIndex: answer ? 0 : 1,
+        sourcePage,
+      })),
+  }),
 };
 
-async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
-  const out: R[] = new Array(items.length);
+/** Promise.allSettled, running at most `limit` at a time. */
+async function settleLimit<T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T) => Promise<R>
+): Promise<PromiseSettledResult<R>[]> {
+  const out: PromiseSettledResult<R>[] = new Array(items.length);
   let next = 0;
   await Promise.all(
-    Array.from({ length: limit }, async () => {
+    Array.from({ length: Math.min(limit, items.length) }, async () => {
       while (next < items.length) {
         const i = next++;
-        out[i] = await fn(items[i]);
+        [out[i]] = await Promise.allSettled([fn(items[i])]);
       }
     })
   );
   return out;
 }
 
+const isRateLimit = (err: unknown) => {
+  const e = err as { statusCode?: number; data?: { status?: number } };
+  return (e?.statusCode ?? e?.data?.status) === 429 || /429|RESOURCE_EXHAUSTED|quota/i.test(String(err));
+};
+
+const requestSchema = z.object({
+  mode: z.enum(["flashcard", "quiz", "tf"]).catch("flashcard"),
+  pages: z.array(z.object({ page: z.number().int().min(1), text: z.string() })),
+});
+
 export async function POST(req: Request) {
-  const session = await auth();
-  if (!session?.user?.email) {
-    return Response.json({ error: "Unauthorized" }, { status: 401 });
+  if (!(await getUser())) return unauthorized();
+
+  const parsed = requestSchema.safeParse(await req.json().catch(() => null));
+  if (!parsed.success) {
+    return Response.json({ error: "Invalid document." }, { status: 400 });
   }
-
-  const body = await req.json().catch(() => null);
-  const mode: Mode =
-    body?.mode === "quiz" ? "quiz" : body?.mode === "tf" ? "tf" : "flashcard";
-
-  const pages: PageText[] = (Array.isArray(body?.pages) ? body.pages : [])
-    .map((p: { page?: number; text?: string }) => ({
-      page: Number(p?.page) || 1,
-      text: String(p?.text ?? ""),
-    }))
-    .filter((p: PageText) => p.text.trim().length > 0);
+  const { mode } = parsed.data;
+  const pages: PageText[] = parsed.data.pages.filter((p) => p.text.trim());
 
   const totalChars = pages.reduce((n, p) => n + p.text.length, 0);
-  if (pages.length === 0 || totalChars < 200) {
+  if (totalChars < MIN_CHARS) {
     return Response.json({ error: "No usable text found in the document." }, { status: 400 });
   }
   if (totalChars > MAX_CHARS) {
     return Response.json(
-      { error: "Document too long for v1 (max ~22 pages). Try a shorter PDF." },
+      { error: "This document is too long (max ~22 pages of text). Try a shorter PDF." },
       { status: 400 }
     );
   }
 
-  const chunks = chunkPages(pages);
+  const deadline = AbortSignal.timeout(TIME_BUDGET_MS);
+  const results = await settleLimit(chunkPages(pages), CONCURRENCY, (chunk) =>
+    GENERATE[mode](chunk, deadline)
+  );
 
-  try {
-    const results = await mapLimit(chunks, 2, async (chunk) => {
-      const material = `Material (pages ${chunk.startPage}–${chunk.endPage}):\n\n${chunk.text}`;
+  const failures = results.filter((r) => r.status === "rejected").map((r) => r.reason);
+  for (const reason of failures) console.error("Card generation failed for a chunk:", reason);
 
-      // Each mode: its own schema, its own prompt, normalized to GeneratedCard[]
-      if (mode === "quiz") {
-        const r = await generateObject({
-          model: google("gemini-flash-latest"),
-          schema: mcSchema,
-          system: PROMPTS.quiz,
-          prompt: material,
-          maxRetries: 1,
-        });
-        return r.object.questions.map<GeneratedCard>((q) => ({
-          type: "mc",
-          front: q.question,
-          back: q.options[q.correctIndex],
-          options: q.options,
-          correctIndex: q.correctIndex,
-          sourcePage: q.sourcePage || chunk.startPage,
-        }));
-      }
+  const cards = dedupeCards(
+    results.flatMap((r) => (r.status === "fulfilled" ? r.value : []))
+  ).slice(0, MAX_CARDS);
 
-      if (mode === "tf") {
-        const r = await generateObject({
-          model: google("gemini-flash-latest"),
-          schema: tfSchema,
-          system: PROMPTS.tf,
-          prompt: material,
-          maxRetries: 1,
-        });
-        return r.object.statements.map<GeneratedCard>((s) => ({
-          type: "tf",
-          front: s.statement,
-          back: s.answer ? "True" : "False",
-          options: ["True", "False"],
-          correctIndex: s.answer ? 0 : 1,
-          sourcePage: s.sourcePage || chunk.startPage,
-        }));
-      }
-
-      const r = await generateObject({
-        model: google("gemini-flash-latest"),
-        schema: flashcardSchema,
-        system: PROMPTS.flashcard,
-        prompt: material,
-        // Speed boost (3-4x): uncomment ONLY if @ai-sdk/google is v2+
-        //providerOptions: { google: { thinkingConfig: { thinkingBudget: 0 } } },
-        maxRetries: 1,
-      });
-      return r.object.cards.map<GeneratedCard>((c) => ({
-        type: "basic",
-        front: c.front,
-        back: c.back,
-        sourcePage: c.sourcePage || chunk.startPage,
-      }));
-    });
-
-    const seen = new Set<string>();
-    const cards = results
-      .flat()
-      .filter((c) => {
-        const key = c.front.trim().toLowerCase();
-        if (seen.has(key)) return false;
-        seen.add(key);
-        return true;
-      })
-      .slice(0, MAX_CARDS);
-
-    return Response.json({ cards });
-  } catch (err) {
-    const e = err as { statusCode?: number; data?: { status?: number }; message?: string };
-    const status = e.statusCode ?? e.data?.status;
-    const msg = String(err);
-
-    if (status === 429 || msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED") || msg.includes("quota")) {
-      return Response.json(
-        {
-          error:
-            "The AI hit its free-tier rate limit (it's shared by all users of this app). Wait about a minute and try again — if it persists, today's daily quota may be exhausted.",
-        },
-        { status: 429 }
-      );
-    }
-
-    return Response.json({ error: "Card generation failed", detail: msg }, { status: 500 });
+  // Some parts of the document may have failed; what worked is still useful.
+  if (cards.length > 0 || failures.length === 0) {
+    return Response.json({ cards, partial: failures.length > 0 });
   }
+
+  if (failures.some(isRateLimit)) {
+    return Response.json(
+      {
+        error:
+          "The AI hit its free-tier rate limit (it's shared by all users of this app). Wait about a minute and try again — if it persists, today's daily quota may be exhausted.",
+      },
+      { status: 429 }
+    );
+  }
+  if (deadline.aborted) {
+    return Response.json(
+      { error: "The AI took too long to answer. Try again, or use a shorter PDF." },
+      { status: 504 }
+    );
+  }
+  return Response.json({ error: "Card generation failed. Try again in a moment." }, { status: 500 });
 }

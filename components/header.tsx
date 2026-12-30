@@ -1,51 +1,52 @@
 import Link from "next/link";
-import { auth, signOut } from "@/auth";
-import { Button } from "@/components/ui/button";
+import { LogOut, Plus } from "lucide-react";
+import { signOut } from "@/auth";
+import { Logo } from "@/components/logo";
 import { ThemeToggle } from "@/components/theme-toggle";
+import { Button } from "@/components/ui/button";
+import { ButtonLink } from "@/components/ui/button-link";
+import { getUser } from "@/lib/session";
 
 export async function Header() {
-  const session = await auth();
-  const user = session?.user;
+  const user = await getUser();
 
   return (
-    <header className="sticky top-0 z-50 w-full border-b bg-background/80 backdrop-blur supports-[backdrop-filter]:bg-background/60">
+    <header className="sticky top-0 z-50 w-full border-b bg-background/90 backdrop-blur">
       <div className="mx-auto flex h-14 max-w-5xl items-center justify-between px-4">
-        <Link href="/" className="font-semibold tracking-tight">
+        <Link href="/" className="flex items-center gap-2 text-lg font-bold tracking-tight">
+          <Logo />
           Recall
         </Link>
 
-        <div className="flex items-center gap-2">
+        <nav className="flex items-center gap-1 sm:gap-2">
           {user ? (
             <>
-              <nav className="hidden items-center gap-1 sm:flex">
-                <Link href="/decks" className="rounded-md px-3 py-2 text-sm text-muted-foreground hover:bg-muted hover:text-foreground">
-                  Decks
-                </Link>
-                <Link href="/upload" className="rounded-md px-3 py-2 text-sm text-muted-foreground hover:bg-muted hover:text-foreground">
-                  Create
-                </Link>
-              </nav>
-              <Link href="/upload" className="hidden sm:inline-flex">
-                <Button size="sm">+ New deck</Button>
-              </Link>
+              <ButtonLink href="/decks" variant="ghost" size="sm">
+                Decks
+              </ButtonLink>
+              <ButtonLink href="/upload" size="sm">
+                <Plus aria-hidden="true" />
+                New deck
+              </ButtonLink>
               <form
                 action={async () => {
                   "use server";
                   await signOut({ redirectTo: "/login" });
                 }}
               >
-                <Button variant="ghost" size="sm">
-                  Sign out
+                <Button type="submit" variant="ghost" size="sm" title="Sign out">
+                  <LogOut className="sm:hidden" aria-hidden="true" />
+                  <span className="max-sm:sr-only">Sign out</span>
                 </Button>
               </form>
             </>
           ) : (
-            <Link href="/login">
-              <Button size="sm" variant="ghost">Sign in</Button>
-            </Link>
+            <ButtonLink href="/login" size="sm" variant="ghost">
+              Sign in
+            </ButtonLink>
           )}
           <ThemeToggle />
-        </div>
+        </nav>
       </div>
     </header>
   );

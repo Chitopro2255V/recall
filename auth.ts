@@ -1,31 +1,32 @@
 import NextAuth from "next-auth";
 import { DrizzleAdapter } from "@auth/drizzle-adapter";
 import { db } from "@/db";
-import {
-  users, accounts, authenticators, sessions, verificationTokens,
-} from "@/db/schema";
+import { users, accounts, sessions, verificationTokens } from "@/db/schema";
 import type { EmailConfig } from "next-auth/providers/email";
 import GoogleProvider from "next-auth/providers/google";
+
+// Resend's shared onboarding address only delivers to the owner of the Resend
+// account. To email anyone else, verify a domain there and set EMAIL_FROM.
+const EMAIL_FROM = process.env.EMAIL_FROM ?? "Recall <onboarding@resend.dev>";
 
 export const { handlers, auth, signIn, signOut } = NextAuth({
   adapter: DrizzleAdapter(db, {
     usersTable: users,
     accountsTable: accounts,
-    authenticatorsTable: authenticators,
     sessionsTable: sessions,
     verificationTokensTable: verificationTokens,
-    // @auth/drizzle-adapter's bundled types lag behind drizzle-orm's generics.
-    // Runtime shape verified against Auth.js defaults — TODO: remove cast
-    // when the adapter ships updated types.
-  } as any),
+  }),
   providers: [
-        GoogleProvider({
+    GoogleProvider({
       clientId: process.env.GOOGLE_CLIENT_ID!,
       clientSecret: process.env.GOOGLE_CLIENT_SECRET!,
       // Vincula la cuenta Google a un usuario existente con el mismo email
       // (ej: tu cuenta creada vía magic link). Seguro aquí: Google verifica
       // que el email realmente pertenece a quien inicia sesión.
       allowDangerousEmailAccountLinking: true,
+      // We only use Google to identify people and never call its APIs,
+      // so its tokens are not stored.
+      account: () => ({}),
     }),
     // Raw provider object instead of EmailProvider({...}).
     // Providers are plain config; the EmailProvider factory adds defaults
@@ -37,7 +38,7 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
       id: "email",
       name: "Email",
       type: "email",
-      from: "Recall <onboarding@resend.dev>",
+      from: EMAIL_FROM,
       maxAge: 60 * 60, // magic links valid for 1 hour
       async sendVerificationRequest({ identifier, url }) {
         const apiKey = process.env.RESEND_API_KEY;
@@ -64,7 +65,7 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
             "Content-Type": "application/json",
           },
           body: JSON.stringify({
-            from: "Recall <onboarding@resend.dev>",
+            from: EMAIL_FROM,
             to: identifier,
             subject: "Your Recall login link",
             html: `
@@ -84,6 +85,7 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
   pages: {
     signIn: "/login",
     verifyRequest: "/verify",
+    error: "/login", // e.g. expired links: explain it where they can retry
   },
   trustHost: true,
 });
