@@ -62,7 +62,7 @@ export function Uploader() {
       );
       checkLength(pages.reduce((n, p) => n + p.text.length, 0));
 
-      setPhase({ name: "working", message: "Writing your cards. This can take a few minutes when the AI is busy." });
+      setPhase({ name: "working", message: "Writing your cards. This usually takes a few seconds, or longer when the AI is busy." });
       canRetry = true;
       const { cards, partial } = await api<{ cards: GeneratedCard[]; partial: boolean }>("/api/generate", {
         body: { pages, mode },
