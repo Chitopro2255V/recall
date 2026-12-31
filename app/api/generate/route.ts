@@ -4,6 +4,7 @@ import { z } from "zod";
 import { chunkPages, type Chunk, type PageText } from "@/lib/chunker";
 import { cleanCards, dedupeCards } from "@/lib/cards";
 import { withFallback, type Model } from "@/lib/fallback";
+import { detectLanguage, languageRule, type Language } from "@/lib/language";
 import type { GeneratedCard, GenerationMode } from "@/lib/card-types";
 import { MAX_CARDS, MAX_CHARS, MIN_CHARS } from "@/lib/limits";
 import { getUser, unauthorized } from "@/lib/session";
@@ -39,9 +40,9 @@ const sourcePage = z.number().int();
 function defineMode<T>(mode: {
   rules: string;
   schema: z.ZodType<T>;
-  toCards: (output: T) => GeneratedCard[];
+  toCards: (output: T, language?: Language) => GeneratedCard[];
 }) {
-  return async (chunk: Chunk, deadline: AbortSignal): Promise<GeneratedCard[]> => {
+  return async (chunk: Chunk, deadline: AbortSignal, language?: Language): Promise<GeneratedCard[]> => {
     const { object } = await withFallback(
       MODELS,
       deadline,
@@ -49,7 +50,7 @@ function defineMode<T>(mode: {
         generateObject({
           model: google(model),
           schema: mode.schema,
-          system: `${BASE_RULES}\n${mode.rules}`,
+          system: `${BASE_RULES}\n${mode.rules}\n${languageRule(language)}`,
           prompt: `Material (pages ${chunk.startPage}–${chunk.endPage}):\n\n${chunk.text}`,
           // The least thinking that both models support.
           providerOptions: { google: { thinkingConfig: { thinkingLevel: "low" } } },
@@ -57,7 +58,7 @@ function defineMode<T>(mode: {
           abortSignal,
         })
     );
-    return cleanCards(mode.toCards(object as T), chunk);
+    return cleanCards(mode.toCards(object as T, language), chunk);
   };
 }
 
@@ -105,15 +106,13 @@ const GENERATE: Record<GenerationMode, ReturnType<typeof defineMode>> = {
     schema: z.object({
       statements: z.array(z.object({ statement: z.string(), answer: z.boolean(), sourcePage })),
     }),
-    toCards: ({ statements }) =>
-      statements.map(({ statement, answer, sourcePage }) => ({
-        type: "tf",
-        front: statement,
-        back: answer ? "True" : "False",
-        options: ["True", "False"],
-        correctIndex: answer ? 0 : 1,
-        sourcePage,
-      })),
+    toCards: ({ statements }, language) => {
+      const options = language?.labels ?? ["True", "False"];
+      return statements.map(({ statement, answer, sourcePage }) => {
+        const correctIndex = answer ? 0 : 1;
+        return { type: "tf", front: statement, back: options[correctIndex], options, correctIndex, sourcePage };
+      });
+    },
   }),
 };
 
@@ -170,8 +169,9 @@ export async function POST(req: Request) {
   const startedAt = Date.now();
   const deadline = AbortSignal.timeout(TIME_BUDGET_MS);
   const chunks = chunkPages(pages);
+  const language = detectLanguage(pages.map((p) => p.text).join("\n"));
   const results = await settleLimit(chunks, CONCURRENCY, (chunk) =>
-    GENERATE[mode](chunk, deadline)
+    GENERATE[mode](chunk, deadline, language)
   );
 
   const failures = results.filter((r) => r.status === "rejected").map((r) => r.reason);
@@ -180,7 +180,7 @@ export async function POST(req: Request) {
   const cards = dedupeCards(
     results.flatMap((r) => (r.status === "fulfilled" ? r.value : []))
   ).slice(0, MAX_CARDS);
-  console.info(`Generated ${cards.length} cards from ${chunks.length} chunks in ${Date.now() - startedAt} ms`);
+  console.info(`Generated ${cards.length} cards from ${chunks.length} chunks in ${Date.now() - startedAt} ms, language: ${language?.name ?? "unclear"}`);
 
   // Some parts of the document may have failed; what worked is still useful.
   if (cards.length > 0 || failures.length === 0) {

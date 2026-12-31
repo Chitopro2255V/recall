@@ -189,7 +189,7 @@ function CardFields({
 
       {card.type === "tf" && (
         <div className="flex items-center gap-2" role="group" aria-label={`Answer ${number}`}>
-          {["True", "False"].map((answer, i) => (
+          {(card.options ?? ["True", "False"]).map((answer, i) => (
             <Button
               key={answer}
               size="sm"
