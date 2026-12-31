@@ -3,11 +3,12 @@ import { google } from "@ai-sdk/google";
 import { z } from "zod";
 import { chunkPages, type Chunk, type PageText } from "@/lib/chunker";
 import { cleanCards, dedupeCards } from "@/lib/cards";
+import { withFallback } from "@/lib/fallback";
 import type { GeneratedCard, GenerationMode } from "@/lib/card-types";
 import { MAX_CARDS, MAX_CHARS, MIN_CHARS } from "@/lib/limits";
 import { getUser, unauthorized } from "@/lib/session";
 
-export const maxDuration = 60;
+export const maxDuration = 300; // the most Vercel allows on the free plan
 
 // Read from globalThis, not process.env: Gemini's schema subset triggers a
 // harmless warning on every call.
@@ -15,8 +16,12 @@ globalThis.AI_SDK_LOG_WARNINGS = false;
 
 // Stop before the platform kills the function, so the chunks that did
 // finish still reach the user.
-const TIME_BUDGET_MS = 52_000;
+const TIME_BUDGET_MS = 240_000;
 const CONCURRENCY = 3;
+
+// Flash is often slow or overloaded on the free tier; Flash-Lite is the backup.
+const MODELS = ["gemini-flash-latest", "gemini-flash-lite-latest"];
+const ATTEMPT_MS = 60_000;
 
 const BASE_RULES = `- Only use information present in the material. Never invent.
 - Each item tests exactly ONE concept.
@@ -33,15 +38,22 @@ function defineMode<T>(mode: {
   schema: z.ZodType<T>;
   toCards: (output: T) => GeneratedCard[];
 }) {
-  return async (chunk: Chunk, abortSignal: AbortSignal): Promise<GeneratedCard[]> => {
-    const { object } = await generateObject({
-      model: google("gemini-flash-latest"),
-      schema: mode.schema,
-      system: `${BASE_RULES}\n${mode.rules}`,
-      prompt: `Material (pages ${chunk.startPage}–${chunk.endPage}):\n\n${chunk.text}`,
-      maxRetries: 1,
-      abortSignal,
-    });
+  return async (chunk: Chunk, deadline: AbortSignal): Promise<GeneratedCard[]> => {
+    const { object } = await withFallback(
+      MODELS,
+      { attemptMs: ATTEMPT_MS, deadline },
+      (model, abortSignal) =>
+        generateObject({
+          model: google(model),
+          schema: mode.schema,
+          system: `${BASE_RULES}\n${mode.rules}`,
+          prompt: `Material (pages ${chunk.startPage}–${chunk.endPage}):\n\n${chunk.text}`,
+          // Flash thinks at "medium" by default, which is slow and not needed here.
+          providerOptions: { google: { thinkingConfig: { thinkingLevel: "low" } } },
+          maxRetries: 1,
+          abortSignal,
+        })
+    );
     return cleanCards(mode.toCards(object as T), chunk);
   };
 }
@@ -178,7 +190,7 @@ export async function POST(req: Request) {
       { status: 429 }
     );
   }
-  if (deadline.aborted) {
+  if (failures.some((e) => (e as Error)?.name === "TimeoutError")) {
     return Response.json(
       { error: "The AI took too long to answer. Try again, or use a shorter PDF." },
       { status: 504 }
