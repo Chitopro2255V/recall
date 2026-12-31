@@ -3,7 +3,7 @@ import { google } from "@ai-sdk/google";
 import { z } from "zod";
 import { chunkPages, type Chunk, type PageText } from "@/lib/chunker";
 import { cleanCards, dedupeCards } from "@/lib/cards";
-import { withFallback } from "@/lib/fallback";
+import { withFallback, type Model } from "@/lib/fallback";
 import type { GeneratedCard, GenerationMode } from "@/lib/card-types";
 import { MAX_CARDS, MAX_CHARS, MIN_CHARS } from "@/lib/limits";
 import { getUser, unauthorized } from "@/lib/session";
@@ -19,9 +19,12 @@ globalThis.AI_SDK_LOG_WARNINGS = false;
 const TIME_BUDGET_MS = 240_000;
 const CONCURRENCY = 3;
 
-// Flash is often slow or overloaded on the free tier; Flash-Lite is the backup.
-const MODELS = ["gemini-flash-latest", "gemini-flash-lite-latest"];
-const ATTEMPT_MS = 60_000;
+// Flash-Lite goes first because it answers in seconds. Flash is the backup: on
+// the free tier it's often overloaded or takes over a minute.
+const MODELS: Model[] = [
+  { id: "gemini-flash-lite-latest", timeoutMs: 20_000 },
+  { id: "gemini-flash-latest", timeoutMs: 60_000 },
+];
 
 const BASE_RULES = `- Only use information present in the material. Never invent.
 - Each item tests exactly ONE concept.
@@ -41,14 +44,14 @@ function defineMode<T>(mode: {
   return async (chunk: Chunk, deadline: AbortSignal): Promise<GeneratedCard[]> => {
     const { object } = await withFallback(
       MODELS,
-      { attemptMs: ATTEMPT_MS, deadline },
+      deadline,
       (model, abortSignal) =>
         generateObject({
           model: google(model),
           schema: mode.schema,
           system: `${BASE_RULES}\n${mode.rules}`,
           prompt: `Material (pages ${chunk.startPage}–${chunk.endPage}):\n\n${chunk.text}`,
-          // Flash thinks at "medium" by default, which is slow and not needed here.
+          // The least thinking that both models support.
           providerOptions: { google: { thinkingConfig: { thinkingLevel: "low" } } },
           maxRetries: 1,
           abortSignal,
@@ -164,8 +167,10 @@ export async function POST(req: Request) {
     );
   }
 
+  const startedAt = Date.now();
   const deadline = AbortSignal.timeout(TIME_BUDGET_MS);
-  const results = await settleLimit(chunkPages(pages), CONCURRENCY, (chunk) =>
+  const chunks = chunkPages(pages);
+  const results = await settleLimit(chunks, CONCURRENCY, (chunk) =>
     GENERATE[mode](chunk, deadline)
   );
 
@@ -175,6 +180,7 @@ export async function POST(req: Request) {
   const cards = dedupeCards(
     results.flatMap((r) => (r.status === "fulfilled" ? r.value : []))
   ).slice(0, MAX_CARDS);
+  console.info(`Generated ${cards.length} cards from ${chunks.length} chunks in ${Date.now() - startedAt} ms`);
 
   // Some parts of the document may have failed; what worked is still useful.
   if (cards.length > 0 || failures.length === 0) {
